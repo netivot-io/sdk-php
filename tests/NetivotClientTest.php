@@ -18,6 +18,7 @@ use Netivot\Sdk\Enum\ExecutionStatus;
 use Netivot\Sdk\Enum\TenantStatus;
 use Netivot\Sdk\Exception\NetivotException;
 use Netivot\Sdk\NetivotClient;
+use Netivot\Sdk\TaskWorker;
 use Netivot\Sdk\Model\ExecutionDetails;
 use Netivot\Sdk\Model\ExecutionSnapshot;
 use Netivot\Sdk\Model\Tenant;
@@ -109,6 +110,60 @@ $mockTransport = new class implements HttpTransportInterface {
             ];
         }
 
+        if ($method === 'POST' && str_ends_with($url, '/update')) {
+            return [
+                'statusCode' => 200,
+                'body' => json_encode([
+                    'execution_id' => 'exec-1',
+                    'workflow_name' => 'pix-cashout',
+                    'workflow_version' => '1.0.0',
+                    'idempotency_key' => 'k1',
+                    'correlation_id' => 'c1',
+                    'current_state' => 'DONE',
+                    'status' => 'COMPLETED',
+                    'context_data' => [],
+                    'tenant_id' => 'bank-a',
+                    'version' => 2,
+                    'created_at' => '2026-12-17T12:00:00Z',
+                    'updated_at' => '2026-12-17T12:00:01Z',
+                ], JSON_THROW_ON_ERROR),
+            ];
+        }
+
+        if ($method === 'POST' && str_ends_with($url, '/query')) {
+            return [
+                'statusCode' => 200,
+                'body' => json_encode([
+                    'executionId' => 'exec-1',
+                    'currentState' => 'DONE',
+                    'status' => 'COMPLETED',
+                    'result' => 500,
+                ], JSON_THROW_ON_ERROR),
+            ];
+        }
+
+        if ($method === 'POST' && str_ends_with($url, '/v1/tasks/poll')) {
+            return [
+                'statusCode' => 200,
+                'body' => json_encode([
+                    'found' => true,
+                    'task_id' => 't-php-1',
+                    'task_token' => 'tok-php-1',
+                    'execution_id' => 'exec-1',
+                    'state_name' => 'STEP_1',
+                    'payload' => ['amount' => 500],
+                ], JSON_THROW_ON_ERROR),
+            ];
+        }
+
+        if ($method === 'POST' && str_ends_with($url, '/heartbeat')) {
+            return ['statusCode' => 200, 'body' => '{"renewed":true}'];
+        }
+
+        if ($method === 'POST' && str_ends_with($url, '/complete')) {
+            return ['statusCode' => 500, 'body' => '{"error":"DOWN","message":"complete failed"}'];
+        }
+
         return ['statusCode' => 404, 'body' => '{}'];
     }
 };
@@ -152,5 +207,28 @@ try {
     $caught = $e->statusCode === 403 && $e->errorCode === 'TENANT_SUSPENDED' && !$e->isRetryable();
 }
 assert($caught, 'Expected non-retryable NetivotException 403 TENANT_SUSPENDED');
+
+$upd = $client->updateWorkflow('pix-cashout', 'exec-1', 'CONFIRM', ['ok' => true]);
+assert($upd->status === ExecutionStatus::COMPLETED);
+
+$q = $client->queryWorkflow('pix-cashout', 'exec-1', 'payload.amount');
+assert($q['result'] === 500);
+
+assert($client->heartbeatTask('t-php-1', 'tok-php-1', 30000) === true);
+
+$workerErr = null;
+$worker = new TaskWorker(
+    client: $client,
+    queueName: 'q1',
+    workerId: 'w-php-1',
+    handler: static fn(array $task): array => ['done' => true],
+    onError: static function (Throwable $e) use (&$workerErr): void {
+        $workerErr = $e;
+    },
+);
+assert($worker->runOnce() === true);
+assert($workerErr instanceof NetivotException);
+$failCalls = array_filter($mockTransport->requests, static fn(array $r): bool => str_ends_with($r['url'], '/fail'));
+assert(count($failCalls) === 0, 'completeTask failure must never trigger failTask');
 
 echo "PHP 8.2+ Hardened Typed SDK tests PASSED\n";

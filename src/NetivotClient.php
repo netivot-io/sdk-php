@@ -25,7 +25,7 @@ final class NetivotClient
         string $tenantId = 'default',
         private readonly ?string $bearerToken = null,
         float $timeoutSeconds = 15.0,
-        private readonly int $maxAttempts = 1,
+        private readonly int $maxAttempts = 3,
         private readonly int $baseDelayMs = 100,
         private readonly int $maxDelayMs = 2000,
         ?HttpTransportInterface $transport = null,
@@ -218,28 +218,151 @@ final class NetivotClient
     /**
      * @return array<string, mixed>
      */
-    public function pollTask(string $queueName, string $workerId, int $leaseMs = 30000, ?string $tenantId = null): array
-    {
+    public function pollTask(
+        string $queueName,
+        string $workerId,
+        int $leaseMs = 30000,
+        ?string $tenantId = null,
+        ?string $traceparent = null,
+    ): array {
+        self::requireNonBlank($queueName, 'queueName');
+        self::requireNonBlank($workerId, 'workerId');
+        $effectiveLease = $leaseMs > 0 ? $leaseMs : 30000;
+        // PollTask claims a lease; never auto-retry on lost response to avoid double-claiming.
         return $this->requestJson(
             'POST',
             '/v1/tasks/poll',
-            ['queue_name' => $queueName, 'worker_id' => $workerId, 'lease_ms' => $leaseMs],
-            ['X-Tenant-Id' => $this->resolveTenant($tenantId)]
+            ['queue_name' => $queueName, 'worker_id' => $workerId, 'lease_ms' => $effectiveLease],
+            $this->buildHeaders($tenantId, null, null, $traceparent),
+            true
         );
+    }
+
+    public function heartbeatTask(
+        string $taskId,
+        string $taskToken,
+        int $leaseMs = 30000,
+        ?string $tenantId = null,
+        ?string $traceparent = null,
+    ): bool {
+        self::requireNonBlank($taskId, 'taskId');
+        self::requireNonBlank($taskToken, 'taskToken');
+        $effectiveLease = $leaseMs > 0 ? $leaseMs : 30000;
+        $data = $this->requestJson(
+            'POST',
+            '/v1/tasks/' . rawurlencode($taskId) . '/heartbeat',
+            ['task_token' => $taskToken, 'lease_ms' => $effectiveLease],
+            $this->buildHeaders($tenantId, null, null, $traceparent),
+            true
+        );
+        return (bool) ($data['renewed'] ?? false);
     }
 
     /**
      * @param array<string, mixed> $result
      */
-    public function completeTask(string $taskId, string $taskToken, array $result = [], ?string $tenantId = null): ExecutionSnapshot
-    {
+    public function completeTask(
+        string $taskId,
+        string $taskToken,
+        array $result = [],
+        ?string $tenantId = null,
+        ?string $traceparent = null,
+    ): ExecutionSnapshot {
+        self::requireNonBlank($taskId, 'taskId');
+        self::requireNonBlank($taskToken, 'taskToken');
         $data = $this->requestJson(
             'POST',
             '/v1/tasks/' . rawurlencode($taskId) . '/complete',
             ['task_token' => $taskToken, 'result' => (object) $result],
-            ['X-Tenant-Id' => $this->resolveTenant($tenantId)]
+            $this->buildHeaders($tenantId, "task-complete:{$taskId}:{$taskToken}", null, $traceparent)
         );
         return ExecutionSnapshot::fromArray($data);
+    }
+
+    public function failTask(
+        string $taskId,
+        string $taskToken,
+        string $errorMessage,
+        ?string $tenantId = null,
+        ?string $traceparent = null,
+    ): ExecutionSnapshot {
+        self::requireNonBlank($taskId, 'taskId');
+        self::requireNonBlank($taskToken, 'taskToken');
+        $data = $this->requestJson(
+            'POST',
+            '/v1/tasks/' . rawurlencode($taskId) . '/fail',
+            ['task_token' => $taskToken, 'error_message' => $errorMessage],
+            $this->buildHeaders($tenantId, "task-fail:{$taskId}:{$taskToken}", null, $traceparent)
+        );
+        return ExecutionSnapshot::fromArray($data);
+    }
+
+    /**
+     * @param array<string, mixed> $data
+     */
+    public function updateWorkflow(
+        string $workflowName,
+        string $executionId,
+        string $event,
+        array $data = [],
+        ?string $idempotencyKey = null,
+        ?string $tenantId = null,
+        ?string $traceparent = null,
+    ): ExecutionSnapshot {
+        $safeWf = rawurlencode(self::requireNonBlank($workflowName, 'workflowName'));
+        $safeId = rawurlencode(self::requireNonBlank($executionId, 'executionId'));
+        $safeEvent = self::requireNonBlank($event, 'event');
+        $idem = self::nonBlankOrDefault($idempotencyKey, self::uuidV4());
+        $decoded = $this->requestJson(
+            'POST',
+            "/v1/workflows/{$safeWf}/executions/{$safeId}/update",
+            ['event' => $safeEvent, 'data' => (object) $data],
+            $this->buildHeaders($tenantId, $idem, null, $traceparent)
+        );
+        return ExecutionSnapshot::fromArray($decoded);
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    public function queryWorkflow(
+        string $workflowName,
+        string $executionId,
+        string $expression,
+        ?string $tenantId = null,
+        ?string $traceparent = null,
+    ): array {
+        $safeWf = rawurlencode(self::requireNonBlank($workflowName, 'workflowName'));
+        $safeId = rawurlencode(self::requireNonBlank($executionId, 'executionId'));
+        $safeExpr = self::requireNonBlank($expression, 'expression');
+        return $this->requestJson(
+            'POST',
+            "/v1/workflows/{$safeWf}/executions/{$safeId}/query",
+            ['expression' => $safeExpr],
+            $this->buildHeaders($tenantId, null, null, $traceparent)
+        );
+    }
+
+    /**
+     * @return array<string, string>
+     */
+    private function buildHeaders(
+        ?string $tenantId = null,
+        ?string $idempotencyKey = null,
+        ?string $traceId = null,
+        ?string $traceparent = null,
+    ): array {
+        $headers = ['X-Tenant-Id' => self::nonBlankOrDefault($tenantId, $this->tenantId)];
+        if ($idempotencyKey !== null && trim($idempotencyKey) !== '') {
+            $headers['Idempotency-Key'] = $idempotencyKey;
+        }
+        if ($traceId !== null && trim($traceId) !== '') {
+            $headers['X-Trace-Id'] = $traceId;
+        }
+        if ($traceparent !== null && trim($traceparent) !== '') {
+            $headers['traceparent'] = $traceparent;
+        }
+        return $headers;
     }
 
     /**
@@ -288,7 +411,7 @@ final class NetivotClient
      * @param array<string, string> $extraHeaders
      * @return array<mixed>
      */
-    private function requestJson(string $method, string $path, ?array $body = null, array $extraHeaders = []): array
+    private function requestJson(string $method, string $path, ?array $body = null, array $extraHeaders = [], bool $noRetry = false): array
     {
         $headers = $extraHeaders;
         $jsonBody = null;
@@ -300,7 +423,7 @@ final class NetivotClient
             $headers['Authorization'] = 'Bearer ' . $this->bearerToken;
         }
 
-        $maxAttempts = max(1, $this->maxAttempts);
+        $maxAttempts = $noRetry ? 1 : max(1, $this->maxAttempts);
         for ($attempt = 1; ; $attempt++) {
             try {
                 $resp = $this->transport->send($method, $this->baseUrl . $path, $headers, $jsonBody);
